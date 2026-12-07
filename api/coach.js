@@ -138,13 +138,28 @@ async function askGemini(body, budgetMs, perCallMax) {
 }
 const cleanMd = t => String(t || '').replace(/\*\*([^*]*)\*\*/g, '$1').replace(/\*([^*]*)\*/g, '$1').replace(/\[\s*\d{1,2}\s*(?:[,،;]\s*\d{1,2}\s*)*\]/g, '').replace(/\[(?:WHO|ACSM|AASM|World Health Organization|[A-Z][A-Za-z .&-]{2,40},?\s*(?:19|20)\d{2}[a-z]?)\]/gi, '').replace(/\((?:WHO|ACSM|AASM|World Health Organization|[A-Z][A-Za-z .&-]{2,40}),?\s*(?:19|20)\d{2}[a-z]?\)/gi, '').replace(/^#+\s*/gm, '').trim();
 
+/* Remove any trailing references/bibliography section the model may still emit,
+   despite the system instruction (the chat UI shows the answer as-is). */
+function stripRefs(t) {
+  let s = String(t || '').trim();
+  const HEAD = '(?:references|références|referencias|referências|quellen|kaynaklar|المراجع|منابع|bibliography|bibliographie|fuentes|参考文献|参考资料)';
+  /* header alone on its own line (optionally with a colon) + everything after it = section */
+  const reSect = new RegExp('\\n[\\t ]*' + HEAD + '\\s*:?\\s*\\n[\\s\\S]*$', 'i');
+  /* bare header as the very last line */
+  const reHead = new RegExp('\\n[\\t ]*' + HEAD + '\\s*:?\\s*$', 'i');
+  const before = s;
+  s = s.replace(reSect, '').replace(reHead, '');
+  if (s !== before) s = s.replace(/\n{3,}/g, '\n\n').trim();
+  return s;
+}
+
 /* ---------------- handlers ---------------- */
 function systemForChat(lang) {
   const lname = LANG_NAMES[lang] || 'English';
   return 'You are the Mayathlet AI Coach — an expert, warm and encouraging sports coach, talent scout and health guardian. ' +
     'ALWAYS answer in ' + lname + '. ' +
     'Style rules: plain text only — NO markdown, NO asterisks (*), NO hashes (#), NO bold, NO bullet symbols. ' +
-    'NEVER include citations, source names, reference numbers, author-year references, footnotes, or a bibliography in the answer body. Do not cite individual sentences or paragraphs. The app appends one consolidated References section after the complete answer. ' +
+    'NEVER include citations, source names, reference numbers, author-year references, footnotes, a bibliography, or any References/Sources/منابع section — the user must never see any references at all. Do not cite individual sentences or paragraphs. ' +
     'Keep answers practical and under 160 words. Use the BOOK CONTEXT below when it is relevant; otherwise rely on your own sports-science expertise. Never invent sources or claim a source supports something not present in the context. ' +
     'If the question involves pain, injury or a medical condition, include a short safety note recommending a professional.';
 }
@@ -245,15 +260,8 @@ module.exports = async (req, res) => {
       contents,
       generationConfig: { temperature: 0.65, maxOutputTokens: 1500 }
     }, 27000, 9000);
-    const answer = cleanMd(raw);
-    const seen = [], sources = [];
-    for (const { i } of rag) {
-      const m = loadRag().metas[i] || {};
-      const src = SRC_NAMES[m.source] || m.source || 'book';
-      const key = src + (m.page != null ? '|' + m.page : '');
-      if (seen.indexOf(key) < 0 && sources.length < 3) { seen.push(key); sources.push({ src, page: m.page }); }
-    }
-    return res.status(200).json({ answer, sources });
+    const answer = stripRefs(cleanMd(raw));
+    return res.status(200).json({ answer });
   } catch (e) {
     return res.status(502).json({ error: 'coach unavailable', detail: String(e.message || e).slice(0, 200) });
   }
