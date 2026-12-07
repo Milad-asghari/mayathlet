@@ -12,7 +12,7 @@ const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS || 'https://mayathl
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 20;
 const rateBuckets = new Map();
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-3.8-flash'];
+const MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 
 const SRC_NAMES = {
@@ -110,20 +110,29 @@ async function gemini(model, body, timeoutMs) {
   } finally { clearTimeout(to); }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-/* Single attempt per model (retries burn the small free-tier daily quota); adaptive per-call
-   timeout keeps the whole chain inside maxDuration. */
+/* Per model: up to 2 attempts, with the 2nd only for transient 503/429 capacity errors
+   (Google rejects those before free-tier quota is consumed, so a retry is free).
+   Per-call cap of 9000ms (was 5000) lets slow-but-alive models answer instead of aborting;
+   the budget check keeps the whole chain inside maxDuration. */
 async function askGemini(body, budgetMs, perCallMax) {
-  const budget = budgetMs || 27000, cap = perCallMax || 5000;
+  const budget = budgetMs || 27000, cap = perCallMax || 9000;
   const t0 = Date.now();
   const errs = [];
+  let hardFail = false;
   for (const m of MODELS) {
-    const remaining = budget - (Date.now() - t0);
-    if (remaining < 4500) break;
-    try { return await gemini(m, body, Math.min(cap, remaining)); } catch (e) {
-      errs.push(m + ': ' + (e.status || '') + ' ' + String(e.message || e).slice(0, 100));
-      if (e.status === 400 && /API key/i.test(e.message)) break;
-      if (Date.now() - t0 < budget - 1000) await sleep(250);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const remaining = budget - (Date.now() - t0);
+      if (remaining < 4500) break;
+      try { return await gemini(m, body, Math.min(cap, remaining)); } catch (e) {
+        errs.push(m + (attempt > 1 ? ' (retry)' : '') + ': ' + (e.status || '') + ' ' + String(e.message || e).slice(0, 100));
+        if (e.status === 400 && /API key/i.test(e.message)) { hardFail = true; break; }
+        const transient = e.status === 503 || e.status === 429;
+        if (!transient || attempt === 2) break;
+        if (Date.now() - t0 < budget - 1000) await sleep(300);
+      }
     }
+    if (hardFail) break;
+    if (Date.now() - t0 < budget - 1000) await sleep(250);
   }
   throw new Error('all models failed | ' + errs.join(' || '));
 }
@@ -200,7 +209,7 @@ module.exports = async (req, res) => {
         systemInstruction: { parts: [{ text: prompt }] },
         contents: [{ role: 'user', parts: [{ text: 'Build the weekly plan for this athlete.' }] }],
         generationConfig: { temperature: 0.55, maxOutputTokens: 2500, responseMimeType: 'application/json' }
-      }, 27000, 5000);
+      }, 27000, 9000);
       let j;
       try { j = JSON.parse(txt); } catch (e) { j = JSON.parse(String(txt).replace(/```json|```/g, '').trim()); }
       const OKK = ['str', 'ski', 'car', 'mob', 'rest'];
@@ -235,7 +244,7 @@ module.exports = async (req, res) => {
       systemInstruction: { parts: [{ text: sys }] },
       contents,
       generationConfig: { temperature: 0.65, maxOutputTokens: 1500 }
-    }, 27000, 5000);
+    }, 27000, 9000);
     const answer = cleanMd(raw);
     const seen = [], sources = [];
     for (const { i } of rag) {
