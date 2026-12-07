@@ -1,0 +1,36 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Public leaderboard reads. Player documents contain only leaderboard fields.
+    match /players/{uid} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'username', 'en', 'sports', 'reaction', 'taps', 'balance',
+          'breath', 'memory', 'ready', 'xp', 'photo', 'up'
+        ])
+        && request.resource.data.username is string
+        && request.resource.data.username.size() <= 32
+        && request.resource.data.en is string
+        && request.resource.data.en.size() <= 80
+        && request.resource.data.sports is list
+        && request.resource.data.sports.size() <= 30
+        && request.resource.data.xp is int
+        && request.resource.data.xp >= 0
+        && request.resource.data.xp <= 10000000
+        && request.resource.data.ready is number
+        && request.resource.data.ready >= 0
+        && request.resource.data.ready <= 100
+        && request.resource.data.up is int
+        && request.resource.data.photo is string
+        && request.resource.data.photo.size() <= 700000
+        && (request.resource.data.reaction == null || request.resource.data.reaction is number)
+        && (request.resource.data.taps == null || request.resource.data.taps is number)
+        && (request.resource.data.balance == null || request.resource.data.balance is number)
+        && (request.resource.data.breath == null || request.resource.data.breath is number)
+        && (request.resource.data.memory == null || request.resource.data.memory is number);
+      allow delete: if request.auth != null && request.auth.uid == uid;
+    }
+  }
+}
