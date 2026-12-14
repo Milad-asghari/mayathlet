@@ -12,7 +12,7 @@ const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS || 'https://mayathl
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX = 20;
 const rateBuckets = new Map();
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-3.8-flash'];
+const MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-flash-latest', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'];
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 
 const SRC_NAMES = {
@@ -60,7 +60,12 @@ function tokenize(q) {
   return String(q || '').toLowerCase().split(/[\s.,!?؟،;:()\[\]"'،]+/).filter(w => w.length > 2).slice(0, 24);
 }
 function retrieve(question, qvec, k) {
-  const { docs, metas, emb } = loadRag();
+  /* graceful degradation: if the bundled RAG data is absent (fresh deployment
+     without api/_data), the coach still answers via Gemini — just without the
+     book context — instead of failing the whole request. */
+  let rag;
+  try { rag = loadRag(); } catch (e) { return []; }
+  const { docs, metas, emb } = rag;
   const n = emb.n, dim = emb.dim;
   const kw = tokenize(question);
   const scores = new Float64Array(n);
@@ -110,24 +115,52 @@ async function gemini(model, body, timeoutMs) {
   } finally { clearTimeout(to); }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-/* Single attempt per model (retries burn the small free-tier daily quota); adaptive per-call
-   timeout keeps the whole chain inside maxDuration. */
+/* Per model: up to 2 attempts, with the 2nd only for transient 503/429 capacity errors
+   (Google rejects those before free-tier quota is consumed, so a retry is free).
+   Per-call cap of 9000ms (was 5000) lets slow-but-alive models answer instead of aborting;
+   the budget check keeps the whole chain inside maxDuration. */
 async function askGemini(body, budgetMs, perCallMax) {
-  const budget = budgetMs || 27000, cap = perCallMax || 5000;
+  const budget = budgetMs || 27000, cap = perCallMax || 9000;
   const t0 = Date.now();
   const errs = [];
+  let hardFail = false;
   for (const m of MODELS) {
-    const remaining = budget - (Date.now() - t0);
-    if (remaining < 4500) break;
-    try { return await gemini(m, body, Math.min(cap, remaining)); } catch (e) {
-      errs.push(m + ': ' + (e.status || '') + ' ' + String(e.message || e).slice(0, 100));
-      if (e.status === 400 && /API key/i.test(e.message)) break;
-      if (Date.now() - t0 < budget - 1000) await sleep(250);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const remaining = budget - (Date.now() - t0);
+      if (remaining < 4500) break;
+      try { return await gemini(m, body, Math.min(cap, remaining)); } catch (e) {
+        errs.push(m + (attempt > 1 ? ' (retry)' : '') + ': ' + (e.status || '') + ' ' + String(e.message || e).slice(0, 100));
+        if (e.status === 400 && /API key/i.test(e.message)) { hardFail = true; break; }
+        const transient = e.status === 503 || e.status === 429;
+        if (!transient || attempt === 2) break;
+        if (Date.now() - t0 < budget - 1000) await sleep(300);
+      }
     }
+    if (hardFail) break;
+    if (Date.now() - t0 < budget - 1000) await sleep(250);
   }
   throw new Error('all models failed | ' + errs.join(' || '));
 }
 const cleanMd = t => String(t || '').replace(/\*\*([^*]*)\*\*/g, '$1').replace(/\*([^*]*)\*/g, '$1').replace(/\[\s*\d{1,2}\s*(?:[,،;]\s*\d{1,2}\s*)*\]/g, '').replace(/\[(?:WHO|ACSM|AASM|World Health Organization|[A-Z][A-Za-z .&-]{2,40},?\s*(?:19|20)\d{2}[a-z]?)\]/gi, '').replace(/\((?:WHO|ACSM|AASM|World Health Organization|[A-Z][A-Za-z .&-]{2,40}),?\s*(?:19|20)\d{2}[a-z]?\)/gi, '').replace(/^#+\s*/gm, '').trim();
+
+/* Remove any trailing references/bibliography section the model may still emit,
+   despite the system instruction (the chat UI shows the answer as-is).
+   Covers: a header line followed by a section, a bare trailing header, and a
+   trailing "Source(s): …" / "منابع: …" line — in all 8 UI languages. */
+function stripRefs(t) {
+  let s = String(t || '').trim();
+  const HEAD = '(?:references|références|referencias|referências|quellen|kaynaklar|المراجع|منابع|bibliography|bibliographie|fuentes|参考文献|参考资料|sources|source)';
+  /* header alone on its own line (optionally with a colon) + everything after it = section */
+  const reSect = new RegExp('(?:^|\\n)[\\t ]*' + HEAD + '\\s*:?\\s*\\n[\\s\\S]*$', 'i');
+  /* bare header as the very last line */
+  const reHead = new RegExp('(?:^|\\n)[\\t ]*' + HEAD + '\\s*:?\\s*$', 'i');
+  /* trailing single line "Source(s): …" / "منابع: …" */
+  const reLine = new RegExp('(?:^|\\n)[\\t ]*' + HEAD + '\\s*:[^\\n]*$', 'i');
+  const before = s;
+  s = s.replace(reSect, '').replace(reHead, '').replace(reLine, '');
+  if (s !== before) s = s.replace(/\n{3,}/g, '\n\n').trim();
+  return s;
+}
 
 /* ---------------- handlers ---------------- */
 function systemForChat(lang) {
@@ -135,7 +168,7 @@ function systemForChat(lang) {
   return 'You are the Mayathlet AI Coach — an expert, warm and encouraging sports coach, talent scout and health guardian. ' +
     'ALWAYS answer in ' + lname + '. ' +
     'Style rules: plain text only — NO markdown, NO asterisks (*), NO hashes (#), NO bold, NO bullet symbols. ' +
-    'NEVER include citations, source names, reference numbers, author-year references, footnotes, or a bibliography in the answer body. Do not cite individual sentences or paragraphs. The app appends one consolidated References section after the complete answer. ' +
+    'NEVER include citations, source names, reference numbers, author-year references, footnotes, a bibliography, or any References/Sources/منابع section — the user must never see any references at all. Do not cite individual sentences or paragraphs. ' +
     'Keep answers practical and under 160 words. Use the BOOK CONTEXT below when it is relevant; otherwise rely on your own sports-science expertise. Never invent sources or claim a source supports something not present in the context. ' +
     'If the question involves pain, injury or a medical condition, include a short safety note recommending a professional.';
 }
@@ -200,7 +233,7 @@ module.exports = async (req, res) => {
         systemInstruction: { parts: [{ text: prompt }] },
         contents: [{ role: 'user', parts: [{ text: 'Build the weekly plan for this athlete.' }] }],
         generationConfig: { temperature: 0.55, maxOutputTokens: 2500, responseMimeType: 'application/json' }
-      }, 27000, 5000);
+      }, 27000, 9000);
       let j;
       try { j = JSON.parse(txt); } catch (e) { j = JSON.parse(String(txt).replace(/```json|```/g, '').trim()); }
       const OKK = ['str', 'ski', 'car', 'mob', 'rest'];
@@ -235,16 +268,9 @@ module.exports = async (req, res) => {
       systemInstruction: { parts: [{ text: sys }] },
       contents,
       generationConfig: { temperature: 0.65, maxOutputTokens: 1500 }
-    }, 27000, 5000);
-    const answer = cleanMd(raw);
-    const seen = [], sources = [];
-    for (const { i } of rag) {
-      const m = loadRag().metas[i] || {};
-      const src = SRC_NAMES[m.source] || m.source || 'book';
-      const key = src + (m.page != null ? '|' + m.page : '');
-      if (seen.indexOf(key) < 0 && sources.length < 3) { seen.push(key); sources.push({ src, page: m.page }); }
-    }
-    return res.status(200).json({ answer, sources });
+    }, 27000, 9000);
+    const answer = stripRefs(cleanMd(raw));
+    return res.status(200).json({ answer });
   } catch (e) {
     return res.status(502).json({ error: 'coach unavailable', detail: String(e.message || e).slice(0, 200) });
   }
