@@ -1,5 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    { "source": "/", "destination": "/app", "permanent": false }
+  ],
+  "rewrites": [
+    { "source": "/app", "destination": "/api/serve" }
+  ],
   "headers": [
     {
       "source": "/models/(.*)",
@@ -20,6 +26,11 @@
     "api/coach.js": {
       "includeFiles": "api/_data/**",
       "maxDuration": 30,
+      "regions": ["iad1"]
+    },
+    "api/serve.js": {
+      "includeFiles": "index.html",
+      "maxDuration": 10,
       "regions": ["iad1"]
     }
   }
